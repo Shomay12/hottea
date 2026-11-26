@@ -263,6 +263,7 @@ class _BrowserAddressBarState extends State<BrowserAddressBar> {
               controller: widget.controller,
               focusNode: widget.focusNode,
               onSubmitted: widget.onSubmitted,
+              textInputAction: TextInputAction.go,
               autocorrect: false,
               enableSuggestions: false,
               style: TextStyle(

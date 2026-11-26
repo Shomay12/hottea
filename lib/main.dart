@@ -2025,7 +2025,7 @@ class _HotTeaWorkspaceScreenState extends State<HotTeaWorkspaceScreen>
                   if (mounted) setState(() {});
                 });
               },
-              onNavigateHome: _homepageUrl != 'about:blank' ? _navigateToHome : null,
+              onNavigateHome: _navigateToHome,
             ),
           ],
         ),

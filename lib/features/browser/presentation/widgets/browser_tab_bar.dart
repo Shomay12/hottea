@@ -199,20 +199,23 @@ class _DesktopTabItemState extends State<_DesktopTabItem> {
                     ),
                   ),
                   const SizedBox(width: 4),
-                  AnimatedOpacity(
-                    duration: GlassTheme.animFast,
-                    opacity: (isActive || _isHovered) ? 1.0 : 0.35,
-                    child: InkWell(
-                      onTap: widget.onClose,
-                      borderRadius: BorderRadius.circular(4),
-                      child: Tooltip(
-                        message: 'Close Tab',
-                        child: Padding(
-                          padding: const EdgeInsets.all(3),
-                          child: Icon(
-                            Icons.close,
-                            size: 13,
-                            color: isActive ? palette.textSecondary : palette.textMuted,
+                  IgnorePointer(
+                    ignoring: !(isActive || _isHovered),
+                    child: AnimatedOpacity(
+                      duration: GlassTheme.animFast,
+                      opacity: (isActive || _isHovered) ? 1.0 : 0.0,
+                      child: InkWell(
+                        onTap: widget.onClose,
+                        borderRadius: BorderRadius.circular(4),
+                        child: Tooltip(
+                          message: 'Close Tab',
+                          child: Padding(
+                            padding: const EdgeInsets.all(3),
+                            child: Icon(
+                              Icons.close,
+                              size: 13,
+                              color: isActive ? palette.textSecondary : palette.textMuted,
+                            ),
                           ),
                         ),
                       ),

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -18,6 +19,7 @@ import 'download_manager.dart';
 /// - Windows (rendered via Microsoft Edge WebView2)
 class InAppBrowserEngine implements BrowserEngine {
   InAppWebViewController? _webViewController;
+  final InAppWebViewKeepAlive? _keepAlive = kIsWeb ? null : InAppWebViewKeepAlive();
 
   final _urlController = StreamController<Uri?>.broadcast();
   final _titleController = StreamController<String>.broadcast();
@@ -31,6 +33,7 @@ class InAppBrowserEngine implements BrowserEngine {
 
   Uri? _currentUrl;
   Uri? _pendingUrl;
+  Uri? _initialRequestUrl;
   String _currentTitle = '';
   double _progress = 0.0;
   bool _isLoading = false;
@@ -48,20 +51,82 @@ class InAppBrowserEngine implements BrowserEngine {
   @override
   final BrowserPlatformCapabilities capabilities;
 
+  void _emit<T>(StreamController<T> controller, T value) {
+    if (!_disposed && !controller.isClosed) {
+      controller.add(value);
+    }
+  }
+
+  bool _isShieldActiveForContext([String? targetHost]) {
+    if (!_shieldConfig.shieldEnabled) return false;
+    final pageHost = _currentUrl?.host;
+    if (pageHost != null && pageHost.isNotEmpty && !_shieldConfig.isShieldEnabledForHost(pageHost)) {
+      return false;
+    }
+    if (targetHost != null && targetHost.isNotEmpty && !_shieldConfig.isShieldEnabledForHost(targetHost)) {
+      return false;
+    }
+    return true;
+  }
+
+  InAppWebViewSettings _buildWebViewSettings({Uri? targetUrl}) {
+    final host = targetUrl?.host ?? _currentUrl?.host;
+    final shieldForHost = _shieldConfig.isShieldEnabledForHost(host);
+    final jsEnabled = !(shieldForHost && _shieldConfig.blockScripts);
+
+    return InAppWebViewSettings(
+      isInspectable: false,
+      javaScriptEnabled: jsEnabled,
+      supportZoom: true,
+      pageZoom: _zoomLevel,
+      transparentBackground: false,
+      incognito: isPrivate,
+      cacheEnabled: !isPrivate,
+      clearCache: isPrivate,
+      clearSessionCache: isPrivate,
+      useOnDownloadStart: true,
+      allowsBackForwardNavigationGestures: true,
+      allowsInlineMediaPlayback: true,
+      isFraudulentWebsiteWarningEnabled: true,
+      domStorageEnabled: true,
+      databaseEnabled: !isPrivate,
+      sharedCookiesEnabled: !isPrivate,
+      // HotTea Shield & Redirection Protections
+      useShouldOverrideUrlLoading: true,
+      javaScriptCanOpenWindowsAutomatically: false,
+      supportMultipleWindows: true,
+      thirdPartyCookiesEnabled: !isPrivate && !_shieldConfig.blockThirdPartyCookies,
+      contentBlockers: HotTeaShieldRules.getContentBlockers(config: _shieldConfig),
+    );
+  }
+
   @override
   HotTeaShieldConfig get shieldConfig => _shieldConfig;
 
   @override
   void updateShieldConfig(HotTeaShieldConfig config) {
+    if (_disposed) return;
     _shieldConfig = config;
-    if (_webViewController != null) {
-      _webViewController?.setSettings(
-        settings: InAppWebViewSettings(
-          thirdPartyCookiesEnabled: !config.blockThirdPartyCookies,
-          contentBlockers: HotTeaShieldRules.getContentBlockers(config: config),
-        ),
-      );
+    final controller = _webViewController;
+    if (controller != null) {
+      unawaited(_syncControllerShieldState(controller, config));
     }
+  }
+
+  Future<void> _syncControllerShieldState(
+    InAppWebViewController controller,
+    HotTeaShieldConfig config,
+  ) async {
+    if (_disposed) return;
+    try {
+      await controller.setSettings(settings: _buildWebViewSettings());
+      await controller.removeAllUserScripts();
+      if (config.shieldEnabled) {
+        await controller.addUserScript(
+          userScript: HotTeaShieldRules.getShieldUserScript(config: config),
+        );
+      }
+    } catch (_) {}
   }
 
   InAppBrowserEngine({
@@ -102,26 +167,32 @@ class InAppBrowserEngine implements BrowserEngine {
 
   @override
   Future<void> initialize({Uri? initialUrl}) async {
+    if (_disposed) return;
     final urlToLoad = initialUrl ?? _initialUrl;
     _currentUrl = urlToLoad;
-    _urlController.add(_currentUrl);
-    _titleController.add(_currentUrl?.host ?? 'HotTea');
-    _progressController.add(0.0);
-    _loadingController.add(false);
+    _currentTitle = urlToLoad.toString() == 'about:blank' ? '' : (urlToLoad.host);
+    _emit(_urlController, _currentUrl);
+    _emit(_titleController, _currentTitle);
+    _emit(_progressController, 0.0);
+    _emit(_loadingController, false);
   }
 
   @override
   Future<void> loadUrl(Uri url) async {
+    if (_disposed) return;
     clearError();
     _blockedCount = 0;
-    _blockedCountController.add(0);
+    _emit(_blockedCountController, 0);
 
-    // Apply Brave QueryFilter and De-AMP if enabled
-    final targetUrl = UrlCleaner.clean(
-      url,
-      deAmpEnabled: _shieldConfig.deAmpEnabled,
-      stripTrackers: _shieldConfig.cleanUrls,
-    );
+    // Apply Brave QueryFilter and De-AMP only when Shield is enabled for this host
+    final shieldActiveForHost = _shieldConfig.isShieldEnabledForHost(url.host);
+    final targetUrl = shieldActiveForHost
+        ? UrlCleaner.clean(
+            url,
+            deAmpEnabled: _shieldConfig.deAmpEnabled,
+            stripTrackers: _shieldConfig.cleanUrls,
+          )
+        : url;
 
     // Scheme validation
     if (targetUrl.scheme != 'http' && targetUrl.scheme != 'https' && targetUrl.scheme != 'about') {
@@ -129,19 +200,58 @@ class InAppBrowserEngine implements BrowserEngine {
         failedUrl: targetUrl,
         message: 'Unsupported protocol scheme "${targetUrl.scheme}". HotTea requires http:// or https://.',
       );
-      _errorController.add(_currentError);
+      _isLoading = false;
+      _emit(_loadingController, false);
+      _emit(_errorController, _currentError);
+      return;
+    }
+
+    // Handle internal Start Page (about:blank) cleanly without leaving stuck loading indicators
+    if (targetUrl.toString() == 'about:blank') {
+      _pendingUrl = null;
+      _currentUrl = targetUrl;
+      _currentTitle = '';
+      _isLoading = false;
+      _progress = 0.0;
+      _emit(_urlController, targetUrl);
+      _emit(_titleController, '');
+      _emit(_progressController, 0.0);
+      _emit(_loadingController, false);
+      if (_webViewController != null) {
+        try {
+          await _webViewController!.stopLoading();
+        } catch (_) {}
+        await _updateHistoryNavigationState();
+      }
+      return;
+    }
+
+    // Direct navigation to known ad/tracker domain blocked when Shield is active
+    if (shieldActiveForHost &&
+        _shieldConfig.blockAdsAndTrackers &&
+        HotTeaShieldRules.isAdOrTracker(targetUrl)) {
+      recordBlockedItem(1);
+      _isLoading = false;
+      _emit(_loadingController, false);
+      _currentError = BrowserNavigationError(
+        failedUrl: targetUrl,
+        message: 'Blocked by HotTea Shield: Identified as advertising or tracker network.',
+      );
+      _emit(_errorController, _currentError);
       return;
     }
 
     _currentUrl = targetUrl;
-    _urlController.add(targetUrl);
+    _emit(_urlController, targetUrl);
     _isLoading = true;
-    _loadingController.add(true);
-    _progressController.add(0.1);
+    _progress = 0.1;
+    _emit(_loadingController, true);
+    _emit(_progressController, 0.1);
 
     if (_webViewController != null) {
       _pendingUrl = null;
       try {
+        await _webViewController!.setSettings(settings: _buildWebViewSettings(targetUrl: targetUrl));
         await _webViewController!.loadUrl(
           urlRequest: URLRequest(url: WebUri.uri(targetUrl)),
         );
@@ -150,40 +260,56 @@ class InAppBrowserEngine implements BrowserEngine {
           failedUrl: targetUrl,
           message: 'Failed to initiate navigation: $e',
         );
-        _errorController.add(_currentError);
         _isLoading = false;
-        _loadingController.add(false);
+        _emit(_loadingController, false);
+        _emit(_errorController, _currentError);
       }
     } else {
-      _pendingUrl = url;
+      _pendingUrl = targetUrl;
     }
   }
 
   @override
   Future<void> goBack() async {
+    if (_disposed) return;
+    clearError();
     if (_webViewController != null) {
-      final canBack = await _webViewController!.canGoBack();
-      if (canBack) {
-        await _webViewController!.goBack();
-      }
+      try {
+        final canBack = await _webViewController!.canGoBack();
+        if (canBack && !_disposed) {
+          await _webViewController!.goBack();
+        }
+      } catch (_) {}
     }
   }
 
   @override
   Future<void> goForward() async {
+    if (_disposed) return;
+    clearError();
     if (_webViewController != null) {
-      final canForward = await _webViewController!.canGoForward();
-      if (canForward) {
-        await _webViewController!.goForward();
-      }
+      try {
+        final canForward = await _webViewController!.canGoForward();
+        if (canForward && !_disposed) {
+          await _webViewController!.goForward();
+        }
+      } catch (_) {}
     }
   }
 
   @override
   Future<void> reload() async {
+    if (_disposed) return;
     clearError();
+    if (_currentUrl?.toString() == 'about:blank') return;
     if (_webViewController != null) {
-      await _webViewController!.reload();
+      try {
+        await _webViewController!.reload();
+      } catch (_) {
+        if (_currentUrl != null) {
+          await loadUrl(_currentUrl!);
+        }
+      }
     } else if (_currentUrl != null) {
       await loadUrl(_currentUrl!);
     }
@@ -191,31 +317,36 @@ class InAppBrowserEngine implements BrowserEngine {
 
   @override
   Future<void> stopLoading() async {
+    if (_disposed) return;
     _isLoading = false;
-    _loadingController.add(false);
+    _emit(_loadingController, false);
     if (_webViewController != null) {
-      await _webViewController!.stopLoading();
+      try {
+        await _webViewController!.stopLoading();
+      } catch (_) {}
     }
   }
 
   @override
   Future<void> findInPage(String text, {bool forward = true}) async {
-    if (_webViewController != null && text.trim().isNotEmpty) {
-      final sanitized = text.replaceAll('"', '\\"');
+    if (_disposed || _webViewController == null || text.trim().isEmpty) return;
+    try {
+      final jsLiteral = jsonEncode(text);
       final backwards = !forward;
       await _webViewController!.evaluateJavascript(
-        source: 'window.find("$sanitized", false, $backwards, true, false, true, false);',
+        source: 'window.find($jsLiteral, false, $backwards, true, false, true, false);',
       );
-    }
+    } catch (_) {}
   }
 
   @override
   Future<void> clearFindInPage() async {
-    if (_webViewController != null) {
+    if (_disposed || _webViewController == null) return;
+    try {
       await _webViewController!.evaluateJavascript(
         source: 'if (window.getSelection) { window.getSelection().removeAllRanges(); }',
       );
-    }
+    } catch (_) {}
   }
 
   double _zoomLevel = 1.0;
@@ -223,46 +354,51 @@ class InAppBrowserEngine implements BrowserEngine {
   @override
   double get zoomLevel => _zoomLevel;
 
-  @override
-  Future<void> zoomIn() async {
-    _zoomLevel = (_zoomLevel * 1.25).clamp(0.25, 5.0);
-    if (_webViewController != null) {
-      await _webViewController!.zoomBy(zoomFactor: 1.25);
-    }
+  Future<void> _applyZoom(double newZoom) async {
+    if (_disposed) return;
+    final previous = _zoomLevel;
+    _zoomLevel = newZoom.clamp(0.25, 5.0);
+    _emit(_progressController, _progress);
+    final controller = _webViewController;
+    if (controller == null) return;
+
+    try {
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        final factor = (_zoomLevel / previous).clamp(0.02, 50.0);
+        await controller.zoomBy(zoomFactor: factor);
+      } else {
+        await controller.setSettings(settings: _buildWebViewSettings());
+      }
+    } catch (_) {}
   }
 
   @override
-  Future<void> zoomOut() async {
-    _zoomLevel = (_zoomLevel * 0.8).clamp(0.25, 5.0);
-    if (_webViewController != null) {
-      await _webViewController!.zoomBy(zoomFactor: 0.8);
-    }
-  }
+  Future<void> zoomIn() => _applyZoom(_zoomLevel * 1.25);
 
   @override
-  Future<void> resetZoom() async {
-    _zoomLevel = 1.0;
-    if (_webViewController != null) {
-      await _webViewController!.zoomBy(zoomFactor: 1.0);
-    }
-  }
+  Future<void> zoomOut() => _applyZoom(_zoomLevel * 0.8);
+
+  @override
+  Future<void> resetZoom() => _applyZoom(1.0);
 
   @override
   Future<void> clearCache() async {
-    if (_webViewController != null) {
+    if (_disposed) return;
+    try {
       await InAppWebViewController.clearAllCache();
-    }
+    } catch (_) {}
   }
 
   @override
   void clearError() {
+    if (_disposed) return;
     _currentError = null;
-    _errorController.add(null);
+    _emit(_errorController, null);
   }
 
   @override
   Future<String?> extractPageContent() async {
-    if (_webViewController == null) return null;
+    if (_disposed || _webViewController == null) return null;
     try {
       final html = await _webViewController!.getHtml();
       return html;
@@ -273,91 +409,91 @@ class InAppBrowserEngine implements BrowserEngine {
 
   @override
   Future<dynamic> evaluateJavascript(String script) async {
-    if (_webViewController == null) return null;
+    if (_disposed || _webViewController == null) return null;
     try {
       return await _webViewController!.evaluateJavascript(source: script);
-    } catch (e) {
+    } catch (_) {
       return null;
     }
   }
 
   Future<void> _updateHistoryNavigationState() async {
-    if (_webViewController != null) {
-      try {
-        final back = await _webViewController!.canGoBack();
-        final forward = await _webViewController!.canGoForward();
-        _canGoBack = back;
-        _canGoForward = forward;
-        _canGoBackController.add(back);
-        _canGoForwardController.add(forward);
-      } catch (_) {}
-    }
+    final controller = _webViewController;
+    if (_disposed || controller == null) return;
+    try {
+      final back = await controller.canGoBack();
+      final forward = await controller.canGoForward();
+      if (_disposed) return;
+      _canGoBack = back;
+      _canGoForward = forward;
+      _emit(_canGoBackController, back);
+      _emit(_canGoForwardController, forward);
+    } catch (_) {}
   }
 
   @override
   Widget buildWidget(BuildContext context) {
+    final targetInitial = _currentUrl ?? _initialUrl;
+    _initialRequestUrl = targetInitial;
+
     return InAppWebView(
       key: ObjectKey(this),
+      keepAlive: _keepAlive,
       initialUrlRequest: URLRequest(
-        url: WebUri.uri(_currentUrl ?? _initialUrl),
+        url: WebUri.uri(targetInitial),
       ),
-      initialSettings: InAppWebViewSettings(
-        isInspectable: false,
-        javaScriptEnabled: true,
-        supportZoom: true,
-        transparentBackground: false,
-        incognito: isPrivate,
-        cacheEnabled: !isPrivate,
-        clearCache: isPrivate,
-        clearSessionCache: isPrivate,
-        useOnDownloadStart: true,
-        allowsBackForwardNavigationGestures: true,
-        allowsInlineMediaPlayback: true,
-        isFraudulentWebsiteWarningEnabled: true,
-        domStorageEnabled: true,
-        databaseEnabled: true,
-        sharedCookiesEnabled: true,
-        // HotTea Shield & Redirection Protections
-        useShouldOverrideUrlLoading: true,
-        javaScriptCanOpenWindowsAutomatically: false,
-        supportMultipleWindows: true,
-        thirdPartyCookiesEnabled: !_shieldConfig.blockThirdPartyCookies,
-        contentBlockers: HotTeaShieldRules.getContentBlockers(config: _shieldConfig),
-      ),
+      initialSettings: _buildWebViewSettings(targetUrl: targetInitial),
       initialUserScripts: UnmodifiableListView<UserScript>([
-        HotTeaShieldRules.getShieldUserScript(config: _shieldConfig),
+        if (_shieldConfig.shieldEnabled)
+          HotTeaShieldRules.getShieldUserScript(config: _shieldConfig),
       ]),
       onCreateWindow: (controller, createWindowAction) async {
+        if (_disposed) return true;
         final request = createWindowAction.request;
         final targetUrl = request.url?.uriValue;
         if (targetUrl != null) {
-          // Block known malicious ad or tracking popups
-          if (_shieldConfig.isShieldEnabledForHost(targetUrl.host) &&
+          // Block known malicious ad or tracking popups when Shield is active for this site
+          if (_isShieldActiveForContext(targetUrl.host) &&
               _shieldConfig.blockAdsAndTrackers &&
               HotTeaShieldRules.isAdOrTracker(targetUrl)) {
             recordBlockedItem(1);
-            return true; // Filtered & suppressed
+            return true;
           }
-          // Same-tab redirection: load destination in the active tab without spawning external windows or losing place
-          if (_shieldConfig.keepNavigationsInSameTab) {
-            await controller.loadUrl(urlRequest: request);
+          // Same-tab redirection: load destination in the active tab without spawning external windows
+          if (!_shieldConfig.shieldEnabled || _shieldConfig.keepNavigationsInSameTab) {
+            final cleaned = _isShieldActiveForContext(targetUrl.host)
+                ? UrlCleaner.clean(
+                    targetUrl,
+                    deAmpEnabled: _shieldConfig.deAmpEnabled,
+                    stripTrackers: _shieldConfig.cleanUrls,
+                  )
+                : targetUrl;
+            try {
+              await controller.loadUrl(urlRequest: URLRequest(url: WebUri.uri(cleaned)));
+            } catch (_) {}
             return true;
           }
         }
         return true;
       },
       shouldOverrideUrlLoading: (controller, navigationAction) async {
+        if (_disposed) return NavigationActionPolicy.CANCEL;
         final uri = navigationAction.request.url?.uriValue;
         if (uri == null) return NavigationActionPolicy.ALLOW;
 
         final scheme = uri.scheme.toLowerCase();
         // Block external non-web protocol hijacks commonly triggered by ad networks
-        if (scheme != 'http' && scheme != 'https' && scheme != 'about' && scheme != 'data' && scheme != 'javascript') {
+        if (scheme != 'http' &&
+            scheme != 'https' &&
+            scheme != 'about' &&
+            scheme != 'data' &&
+            scheme != 'blob' &&
+            scheme != 'javascript') {
           return NavigationActionPolicy.CANCEL;
         }
 
-        // Block ad network redirects attempting to hijack the active tab
-        if (_shieldConfig.isShieldEnabledForHost(uri.host) &&
+        // Block ad network redirects attempting to hijack the active tab when Shield is enabled for this page
+        if (_isShieldActiveForContext(uri.host) &&
             _shieldConfig.blockAdsAndTrackers &&
             HotTeaShieldRules.isAdOrTracker(uri)) {
           recordBlockedItem(1);
@@ -367,37 +503,52 @@ class InAppBrowserEngine implements BrowserEngine {
         return NavigationActionPolicy.ALLOW;
       },
       onWebViewCreated: (controller) async {
+        if (_disposed) return;
         _webViewController = controller;
 
-        // Bridge to receive live blocked tracker and farbled element reports from injected Shield script
-        controller.addJavaScriptHandler(
-          handlerName: 'onShieldBlockedItem',
-          callback: (args) {
-            if (args.isNotEmpty && args[0] is int) {
-              _blockedCount = args[0] as int;
-              _blockedCountController.add(_blockedCount);
-            } else {
-              recordBlockedItem(1);
-            }
-          },
-        );
+        // Bridge to receive live blocked tracker deltas from injected Shield script
+        try {
+          controller.addJavaScriptHandler(
+            handlerName: 'onShieldBlockedItem',
+            callback: (args) {
+              if (_disposed) return;
+              if (args.isNotEmpty && args[0] is num) {
+                final delta = (args[0] as num).toInt();
+                if (delta > 0) {
+                  recordBlockedItem(delta);
+                }
+              } else {
+                recordBlockedItem(1);
+              }
+            },
+          );
+        } catch (_) {}
+
         if (_pendingUrl != null) {
           final target = _pendingUrl!;
           _pendingUrl = null;
-          try {
-            await controller.loadUrl(
-              urlRequest: URLRequest(url: WebUri.uri(target)),
-            );
-          } catch (e) {
-            _currentError = BrowserNavigationError(
-              failedUrl: target,
-              message: 'Failed to load pending URL: $e',
-            );
-            _errorController.add(_currentError);
+          // Avoid cancelling & double-loading if initialUrlRequest already dispatched this exact URL
+          if (target != _initialRequestUrl) {
+            try {
+              await controller.loadUrl(
+                urlRequest: URLRequest(url: WebUri.uri(target)),
+              );
+            } catch (e) {
+              if (!_disposed) {
+                _currentError = BrowserNavigationError(
+                  failedUrl: target,
+                  message: 'Failed to load pending URL: $e',
+                );
+                _isLoading = false;
+                _emit(_loadingController, false);
+                _emit(_errorController, _currentError);
+              }
+            }
           }
         }
       },
       onDownloadStartRequest: (controller, downloadStartRequest) {
+        if (_disposed) return;
         DownloadManager.instance.handleDownloadRequest(
           url: downloadStartRequest.url.uriValue,
           suggestedFilename: downloadStartRequest.suggestedFilename,
@@ -406,43 +557,49 @@ class InAppBrowserEngine implements BrowserEngine {
         );
       },
       onLoadStart: (controller, url) {
+        if (_disposed) return;
         clearError();
         _isLoading = true;
-        _loadingController.add(true);
+        _emit(_loadingController, true);
         if (url != null) {
           _currentUrl = url.uriValue;
-          _urlController.add(_currentUrl);
+          _emit(_urlController, _currentUrl);
         }
       },
       onProgressChanged: (controller, progress) {
+        if (_disposed) return;
         _progress = progress / 100.0;
-        _progressController.add(_progress);
+        _emit(_progressController, _progress);
       },
       onLoadStop: (controller, url) async {
+        if (_disposed) return;
         _isLoading = false;
-        _loadingController.add(false);
+        _emit(_loadingController, false);
         _progress = 1.0;
-        _progressController.add(1.0);
+        _emit(_progressController, 1.0);
         if (url != null) {
           _currentUrl = url.uriValue;
-          _urlController.add(_currentUrl);
+          _emit(_urlController, _currentUrl);
         }
         await _updateHistoryNavigationState();
       },
       onTitleChanged: (controller, title) {
+        if (_disposed) return;
         if (title != null && title.isNotEmpty) {
           _currentTitle = title;
-          _titleController.add(title);
+          _emit(_titleController, title);
         }
       },
       onUpdateVisitedHistory: (controller, url, isReload) async {
+        if (_disposed) return;
         if (url != null) {
           _currentUrl = url.uriValue;
-          _urlController.add(_currentUrl);
+          _emit(_urlController, _currentUrl);
         }
         await _updateHistoryNavigationState();
       },
       onReceivedError: (controller, request, error) {
+        if (_disposed) return;
         final isMainFrame = request.isForMainFrame == true;
         if (!isMainFrame) {
           // Subresource (tracker, ad, image, iframe, script) failure must NEVER break the page
@@ -460,23 +617,38 @@ class InAppBrowserEngine implements BrowserEngine {
         }
 
         _isLoading = false;
-        _loadingController.add(false);
+        _emit(_loadingController, false);
         _currentError = BrowserNavigationError(
           failedUrl: request.url.uriValue,
           message: error.description,
           statusCode: null,
         );
-        _errorController.add(_currentError);
+        _emit(_errorController, _currentError);
       },
       onReceivedHttpError: (controller, request, response) {
         // Intentionally no-op:
-        // HTTP status codes (4xx and 5xx) return valid HTML bodies from web servers.
-        // For instance, Cloudflare Turnstile challenge pages return HTTP 403 Forbidden with
-        // an HTML payload containing the interactive verification widget. Similarly, custom
-        // 404 or 500 pages often provide navigation or login options.
-        // Real browsers render the response page directly. Replacing the entire WebView
-        // with an error screen on HTTP 4xx/5xx blocks challenge completion and prevents
-        // users from accessing sites.
+        // HTTP status codes (4xx and 5xx) return valid HTML bodies from web servers
+        // (including interactive login, 404 navigation, and challenge pages).
+      },
+      onWebContentProcessDidTerminate: (controller) {
+        if (_disposed) return;
+        _isLoading = false;
+        _emit(_loadingController, false);
+        _currentError = BrowserNavigationError(
+          failedUrl: _currentUrl,
+          message: 'The webpage rendering process terminated unexpectedly. Click Try Again to reload the page.',
+        );
+        _emit(_errorController, _currentError);
+      },
+      onRenderProcessGone: (controller, detail) {
+        if (_disposed) return;
+        _isLoading = false;
+        _emit(_loadingController, false);
+        _currentError = BrowserNavigationError(
+          failedUrl: _currentUrl,
+          message: 'The browser renderer process exited unexpectedly. Click Try Again to reload the page.',
+        );
+        _emit(_errorController, _currentError);
       },
     );
   }
@@ -485,7 +657,18 @@ class InAppBrowserEngine implements BrowserEngine {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    final controller = _webViewController;
     _webViewController = null;
+    if (controller != null) {
+      try {
+        await controller.stopLoading();
+      } catch (_) {}
+    }
+    if (_keepAlive != null) {
+      try {
+        await InAppWebViewController.disposeKeepAlive(_keepAlive);
+      } catch (_) {}
+    }
     await _urlController.close();
     await _titleController.close();
     await _progressController.close();
@@ -546,7 +729,8 @@ class InAppBrowserEngine implements BrowserEngine {
 
   @override
   void recordBlockedItem([int count = 1]) {
+    if (_disposed || count <= 0) return;
     _blockedCount += count;
-    _blockedCountController.add(_blockedCount);
+    _emit(_blockedCountController, _blockedCount);
   }
 }

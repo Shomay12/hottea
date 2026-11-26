@@ -207,11 +207,26 @@ class HotTeaShieldRules {
     return adRegex.hasMatch(host);
   }
 
+  static List<String> _buildDisabledUnlessDomains(Set<String> disabledDomains) {
+    final result = <String>[];
+    final domainCheck = RegExp(r'^[a-z0-9.-]+$');
+    for (final raw in disabledDomains) {
+      final d = raw.trim().toLowerCase();
+      if (d.isEmpty || d.startsWith('.') || d.endsWith('.') || !domainCheck.hasMatch(d)) {
+        continue;
+      }
+      result.add(d);
+      result.add('*.$d');
+    }
+    return result;
+  }
+
   /// Returns native WebKit/Chromium content blockers for network filtering and cosmetic element hiding.
   static List<ContentBlocker> getContentBlockers({HotTeaShieldConfig config = const HotTeaShieldConfig()}) {
     if (!config.shieldEnabled) return [];
 
     final List<ContentBlocker> blockers = [];
+    final disabledUnless = _buildDisabledUnlessDomains(config.disabledDomains);
 
     if (config.blockAdsAndTrackers) {
       // 1. Discrete network blockers for known ad and tracker domains.
@@ -221,6 +236,7 @@ class HotTeaShieldRules {
           ContentBlocker(
             trigger: ContentBlockerTrigger(
               urlFilter: '.*${RegExp.escape(domain)}.*',
+              unlessDomain: disabledUnless,
             ),
             action: ContentBlockerAction(
               type: ContentBlockerActionType.BLOCK,
@@ -238,6 +254,7 @@ class HotTeaShieldRules {
         ContentBlocker(
           trigger: ContentBlockerTrigger(
             urlFilter: '.*',
+            unlessDomain: disabledUnless,
           ),
           action: ContentBlockerAction(
             type: ContentBlockerActionType.CSS_DISPLAY_NONE,
@@ -253,6 +270,7 @@ class HotTeaShieldRules {
         ContentBlocker(
           trigger: ContentBlockerTrigger(
             urlFilter: '.*',
+            unlessDomain: disabledUnless,
           ),
           action: ContentBlockerAction(
             type: ContentBlockerActionType.CSS_DISPLAY_NONE,
@@ -278,6 +296,7 @@ class HotTeaShieldRules {
               '*.hcaptcha.com',
               '*.google.com',
               '*.recaptcha.net',
+              ...disabledUnless,
             ],
           ),
           action: ContentBlockerAction(
@@ -298,15 +317,36 @@ class HotTeaShieldRules {
   /// - Brave Farbling Defenses: Randomizes Canvas, WebGL, AudioContext, and Hardware fingerprint vectors.
   /// - Real-time Shield Block Counter Bridge.
   static UserScript getShieldUserScript({HotTeaShieldConfig config = const HotTeaShieldConfig()}) {
+    final disabledJsList = config.disabledDomains
+        .map((d) => d.trim().toLowerCase().replaceAll("'", '').replaceAll('\\', ''))
+        .where((d) => d.isNotEmpty)
+        .map((d) => "'$d'")
+        .join(', ');
+
     final jsCode = '''
 (function() {
+  // --- Per-Site Shield Pause Check ---
+  try {
+    const _currentHost = String((window.location && window.location.hostname) || '').toLowerCase();
+    const _disabledDomains = [$disabledJsList];
+    if (_currentHost && _disabledDomains.length > 0) {
+      for (let i = 0; i < _disabledDomains.length; i++) {
+        const d = _disabledDomains[i];
+        if (_currentHost === d || _currentHost.endsWith('.' + d)) {
+          return;
+        }
+      }
+    }
+  } catch(e) {}
+
   // --- HotTea Shield Real-time Block Counter Bridge ---
   window.__hotteaBlockedCount = 0;
   function reportBlockedItem(delta) {
-    window.__hotteaBlockedCount += (delta || 1);
+    const d = (typeof delta === 'number' && delta > 0) ? delta : 1;
+    window.__hotteaBlockedCount += d;
     try {
       if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
-        window.flutter_inappwebview.callHandler('onShieldBlockedItem', window.__hotteaBlockedCount);
+        window.flutter_inappwebview.callHandler('onShieldBlockedItem', d);
       }
     } catch(e) {}
   }
@@ -582,7 +622,7 @@ class HotTeaShieldRules {
       const _origAnchorClick = window.HTMLAnchorElement.prototype.click;
       window.HTMLAnchorElement.prototype.click = function() {
         try {
-          final href = this.href;
+          const href = this.href;
           if (href) {
             const parsed = new URL(href, window.location.href);
             const host = parsed.hostname.toLowerCase();
@@ -610,29 +650,17 @@ class HotTeaShieldRules {
   ${config.shieldEnabled && (config.autoDismissCookieWalls || config.defuseAntiAdblockAndGates) ? '''
   // --- Ad-Gates, "We Need Support", & Cookie Wall Neutralizer ---
   function defuseGatesAndOverlays() {
-    if (document.body) {
-      document.body.style.setProperty('filter', 'none', 'important');
-      document.body.style.setProperty('-webkit-filter', 'none', 'important');
-      if (document.body.style.overflow === 'hidden') {
-        document.body.style.setProperty('overflow', 'auto', 'important');
-      }
-      if (document.body.style.position === 'fixed') {
-        document.body.style.setProperty('position', 'static', 'important');
-      }
-    }
-    if (document.documentElement) {
-      document.documentElement.style.setProperty('filter', 'none', 'important');
-      document.documentElement.style.setProperty('-webkit-filter', 'none', 'important');
-      if (document.documentElement.style.overflow === 'hidden') {
-        document.documentElement.style.setProperty('overflow', 'auto', 'important');
-      }
-    }
+    let defusedAny = false;
 
     const dialogs = document.querySelectorAll('dialog, [role="dialog"], .modal, .overlay, .popup, #support_modal, #supportModal, .support-gate, .support-modal, #ad-gate, .ad-gate, #daily-ad, .daily-ad, .support-overlay');
     for (let i = 0; i < dialogs.length; i++) {
       const el = dialogs[i];
       if (!el || el === document.body || el === document.documentElement ||
           el.id === 'app' || el.id === 'root' || el.id === 'main' || el.tagName === 'MAIN') {
+        continue;
+      }
+      if (el.getAttribute('data-hottea-defused') === '1') {
+        defusedAny = true;
         continue;
       }
       if (el.id && (el.id.includes('challenge') || el.id.includes('cf-') || el.id.includes('turnstile') || el.id.includes('captcha'))) {
@@ -650,20 +678,50 @@ class HotTeaShieldRules {
           text.includes('adblock detected') ||
           text.includes('turn off your adblocker') ||
           text.includes('please disable adblock')) {
+        el.setAttribute('data-hottea-defused', '1');
         el.style.setProperty('display', 'none', 'important');
         el.style.setProperty('visibility', 'hidden', 'important');
         el.style.setProperty('pointer-events', 'none', 'important');
         el.setAttribute('aria-hidden', 'true');
+        defusedAny = true;
         reportBlockedItem(1);
       }
     }
 
-    const overlays = document.querySelectorAll('.modal-backdrop, #onetrust-consent-sdk, #onetrust-banner-sdk, .cookie-banner, .cookie-consent, [id*="cookie-notice"], .cmp-container, .fc-consent-root, #sp_message_container, .qc-cmp2-container');
+    const overlays = document.querySelectorAll('#onetrust-consent-sdk, #onetrust-banner-sdk, .cookie-banner, .cookie-consent, [id*="cookie-notice"], .cmp-container, .fc-consent-root, #sp_message_container, .qc-cmp2-container, #didomi-host');
     for (let i = 0; i < overlays.length; i++) {
       const o = overlays[i];
       if (o && o !== document.body && o !== document.documentElement && o.id !== 'app' && o.id !== 'root') {
+        if (o.getAttribute('data-hottea-defused') === '1') {
+          defusedAny = true;
+          continue;
+        }
+        o.setAttribute('data-hottea-defused', '1');
         o.style.setProperty('display', 'none', 'important');
+        defusedAny = true;
         reportBlockedItem(1);
+      }
+    }
+
+    // Only unlock body scroll/blur if an ad-gate or cookie wall was actually neutralized on this page,
+    // preserving legitimate site modals, drawers, and full-screen overlays.
+    if (defusedAny) {
+      if (document.body) {
+        document.body.style.setProperty('filter', 'none', 'important');
+        document.body.style.setProperty('-webkit-filter', 'none', 'important');
+        if (document.body.style.overflow === 'hidden') {
+          document.body.style.setProperty('overflow', 'auto', 'important');
+        }
+        if (document.body.style.position === 'fixed') {
+          document.body.style.setProperty('position', 'static', 'important');
+        }
+      }
+      if (document.documentElement) {
+        document.documentElement.style.setProperty('filter', 'none', 'important');
+        document.documentElement.style.setProperty('-webkit-filter', 'none', 'important');
+        if (document.documentElement.style.overflow === 'hidden') {
+          document.documentElement.style.setProperty('overflow', 'auto', 'important');
+        }
       }
     }
   }

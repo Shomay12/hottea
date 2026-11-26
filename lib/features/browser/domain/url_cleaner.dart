@@ -85,17 +85,18 @@ class UrlCleaner {
     // 1. Google AMP Proxy: google.com/amp/s/example.com/path or google.com/amp/example.com/path
     if (host.contains('google.') && uri.pathSegments.isNotEmpty && uri.pathSegments.first == 'amp') {
       final segments = uri.pathSegments;
+      final fragment = uri.hasFragment ? '#${uri.fragment}' : '';
       if (segments.length >= 3 && segments[1] == 's') {
         final targetHost = segments[2];
         final remainingPath = segments.sublist(3).join('/');
         final query = uri.hasQuery ? '?${uri.query}' : '';
-        final unwrapped = 'https://$targetHost${remainingPath.isNotEmpty ? '/$remainingPath' : ''}$query';
+        final unwrapped = 'https://$targetHost${remainingPath.isNotEmpty ? '/$remainingPath' : ''}$query$fragment';
         return Uri.tryParse(unwrapped) ?? uri;
       } else if (segments.length >= 2) {
         final targetHost = segments[1];
         final remainingPath = segments.sublist(2).join('/');
         final query = uri.hasQuery ? '?${uri.query}' : '';
-        final unwrapped = 'https://$targetHost${remainingPath.isNotEmpty ? '/$remainingPath' : ''}$query';
+        final unwrapped = 'https://$targetHost${remainingPath.isNotEmpty ? '/$remainingPath' : ''}$query$fragment';
         return Uri.tryParse(unwrapped) ?? uri;
       }
     }
@@ -107,7 +108,8 @@ class UrlCleaner {
         final targetHost = uri.pathSegments[sIndex + 1];
         final remainingPath = uri.pathSegments.sublist(sIndex + 2).join('/');
         final query = uri.hasQuery ? '?${uri.query}' : '';
-        final unwrapped = 'https://$targetHost${remainingPath.isNotEmpty ? '/$remainingPath' : ''}$query';
+        final fragment = uri.hasFragment ? '#${uri.fragment}' : '';
+        final unwrapped = 'https://$targetHost${remainingPath.isNotEmpty ? '/$remainingPath' : ''}$query$fragment';
         return Uri.tryParse(unwrapped) ?? uri;
       }
     }
@@ -115,15 +117,16 @@ class UrlCleaner {
     return uri;
   }
 
-  /// Removes tracking parameters from [uri].
+  /// Removes tracking parameters from [uri] while preserving multi-value parameters
+  /// and cleanly removing `?` when all query parameters are stripped.
   static Uri stripTrackingParameters(Uri uri) {
     if (!uri.hasQuery) return uri;
 
-    final queryParams = Map<String, String>.from(uri.queryParameters);
+    final queryParamsAll = Map<String, List<String>>.from(uri.queryParametersAll);
     var modified = false;
 
     final keysToRemove = <String>[];
-    for (final key in queryParams.keys) {
+    for (final key in queryParamsAll.keys) {
       final lowerKey = key.toLowerCase();
       if (trackingParameters.contains(lowerKey) ||
           lowerKey.startsWith('utm_') ||
@@ -136,12 +139,22 @@ class UrlCleaner {
     if (!modified) return uri;
 
     for (final k in keysToRemove) {
-      queryParams.remove(k);
+      queryParamsAll.remove(k);
     }
 
-    return uri.replace(
-      queryParameters: queryParams.isEmpty ? null : queryParams,
-    );
+    if (queryParamsAll.isEmpty) {
+      // Note: Uri.replace(queryParameters: null) keeps the original query in Dart!
+      return Uri(
+        scheme: uri.scheme,
+        userInfo: uri.userInfo,
+        host: uri.host,
+        port: uri.hasPort ? uri.port : null,
+        path: uri.path,
+        fragment: uri.hasFragment ? uri.fragment : null,
+      );
+    }
+
+    return uri.replace(queryParameters: queryParamsAll);
   }
 
   /// Performs full Brave-grade sanitization: De-AMP + Tracking Parameter Stripping.

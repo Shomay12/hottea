@@ -2,8 +2,7 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'glass_theme.dart';
 
-/// Reusable glassmorphic surface with backdrop blur, semi-transparent background,
-/// thin border, and soft inner highlights.
+/// Restrained translucent glass surface for contextual menus and floating controls.
 class GlassSurface extends StatelessWidget {
   final Widget child;
   final double blur;
@@ -38,9 +37,10 @@ class GlassSurface extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final palette = GlassTheme.of(context);
     final effectiveRadius = borderRadius ?? BorderRadius.circular(GlassTheme.radiusMd);
-    final effectiveColor = color ?? GlassTheme.surfaceGlass;
-    final effectiveBorder = borderColor ?? GlassTheme.borderSubtle;
+    final effectiveColor = color ?? palette.menuGlass;
+    final effectiveBorder = borderColor ?? palette.border;
 
     Widget surface = ClipRRect(
       borderRadius: effectiveRadius,
@@ -55,13 +55,14 @@ class GlassSurface extends StatelessWidget {
             color: effectiveColor,
             borderRadius: effectiveRadius,
             border: Border.all(color: effectiveBorder, width: borderWidth),
-            boxShadow: shadows ?? [
-              BoxShadow(
-                color: Colors.black.withAlpha(45),
-                blurRadius: 16,
-                offset: const Offset(0, 4),
-              ),
-            ],
+            boxShadow: shadows ??
+                [
+                  BoxShadow(
+                    color: palette.shadowColor,
+                    blurRadius: 10,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
           ),
           child: child,
         ),
@@ -73,10 +74,13 @@ class GlassSurface extends StatelessWidget {
     }
 
     if (onTap != null) {
-      return InkWell(
-        onTap: onTap,
-        borderRadius: effectiveRadius,
-        child: surface,
+      return Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: effectiveRadius,
+          child: surface,
+        ),
       );
     }
 
@@ -84,7 +88,7 @@ class GlassSurface extends StatelessWidget {
   }
 }
 
-/// A horizontal glass toolbar for browser navigation bars, tab bars, and control headers.
+/// Subtle glassmorphic horizontal bar for browser tab strips, toolbars, and mobile bars.
 class GlassToolbar extends StatelessWidget implements PreferredSizeWidget {
   final Widget child;
   final double height;
@@ -97,7 +101,7 @@ class GlassToolbar extends StatelessWidget implements PreferredSizeWidget {
   const GlassToolbar({
     super.key,
     required this.child,
-    this.height = 54.0,
+    this.height = 46.0,
     this.color,
     this.blur = GlassTheme.blurStandard,
     this.borderBottom = true,
@@ -110,6 +114,8 @@ class GlassToolbar extends StatelessWidget implements PreferredSizeWidget {
 
   @override
   Widget build(BuildContext context) {
+    final palette = GlassTheme.of(context);
+
     return ClipRect(
       child: BackdropFilter(
         filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
@@ -117,13 +123,13 @@ class GlassToolbar extends StatelessWidget implements PreferredSizeWidget {
           height: height,
           padding: padding,
           decoration: BoxDecoration(
-            color: color ?? GlassTheme.surfaceGlassDense,
+            color: color ?? palette.toolbarGlass,
             border: Border(
               bottom: borderBottom
-                  ? const BorderSide(color: GlassTheme.borderSubtle, width: 1.0)
+                  ? BorderSide(color: palette.border, width: 1.0)
                   : BorderSide.none,
               top: borderTop
-                  ? const BorderSide(color: GlassTheme.borderSubtle, width: 1.0)
+                  ? BorderSide(color: palette.border, width: 1.0)
                   : BorderSide.none,
             ),
           ),
@@ -134,7 +140,7 @@ class GlassToolbar extends StatelessWidget implements PreferredSizeWidget {
   }
 }
 
-/// A refined glass icon button with hover highlight and compact touch target.
+/// Minimal browser toolbar icon button with short hover and active states.
 class GlassIconButton extends StatefulWidget {
   final Widget icon;
   final String? tooltip;
@@ -142,6 +148,7 @@ class GlassIconButton extends StatefulWidget {
   final double size;
   final double iconSize;
   final Color? color;
+  final Color? iconColor;
   final Color? hoverColor;
   final bool isActive;
 
@@ -150,9 +157,10 @@ class GlassIconButton extends StatefulWidget {
     required this.icon,
     this.tooltip,
     this.onPressed,
-    this.size = 32.0,
+    this.size = 30.0,
     this.iconSize = 18.0,
     this.color,
+    this.iconColor,
     this.hoverColor,
     this.isActive = false,
   });
@@ -166,44 +174,47 @@ class _GlassIconButtonState extends State<GlassIconButton> {
 
   @override
   Widget build(BuildContext context) {
+    final palette = GlassTheme.of(context);
     final isEnabled = widget.onPressed != null;
 
     final backgroundColor = widget.isActive
-        ? GlassTheme.accentTea.withAlpha(45)
-        : (_isHovered
-            ? (widget.hoverColor ?? GlassTheme.surfaceGlassHover)
+        ? palette.accentSoft
+        : (_isHovered && isEnabled
+            ? (widget.hoverColor ?? palette.hoverOverlay)
             : (widget.color ?? Colors.transparent));
 
-    final borderColor = widget.isActive
-        ? GlassTheme.accentTea.withAlpha(120)
-        : (_isHovered ? GlassTheme.borderHighlight : Colors.transparent);
+    final resolvedIconColor = !isEnabled
+        ? palette.textMuted.withAlpha(110)
+        : (widget.iconColor ??
+            (widget.isActive
+                ? palette.accent
+                : (_isHovered ? palette.textPrimary : palette.textSecondary)));
 
     Widget button = MouseRegion(
       onEnter: (_) => setState(() => _isHovered = true),
       onExit: (_) => setState(() => _isHovered = false),
       child: AnimatedContainer(
         duration: GlassTheme.animFast,
+        curve: Curves.easeOutCubic,
         width: widget.size,
         height: widget.size,
         decoration: BoxDecoration(
           color: backgroundColor,
           borderRadius: BorderRadius.circular(GlassTheme.radiusSm),
-          border: Border.all(color: borderColor, width: 1.0),
         ),
-        child: InkWell(
-          onTap: widget.onPressed,
-          borderRadius: BorderRadius.circular(GlassTheme.radiusSm),
-          child: Center(
-            child: IconTheme(
-              data: IconThemeData(
-                size: widget.iconSize,
-                color: isEnabled
-                    ? (widget.isActive
-                        ? GlassTheme.accentTea
-                        : (_isHovered ? Colors.white : GlassTheme.textPrimary))
-                    : GlassTheme.textMuted.withAlpha(120),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: widget.onPressed,
+            borderRadius: BorderRadius.circular(GlassTheme.radiusSm),
+            child: Center(
+              child: IconTheme(
+                data: IconThemeData(
+                  size: widget.iconSize,
+                  color: resolvedIconColor,
+                ),
+                child: widget.icon,
               ),
-              child: widget.icon,
             ),
           ),
         ),
@@ -213,7 +224,6 @@ class _GlassIconButtonState extends State<GlassIconButton> {
     if (widget.tooltip != null && widget.tooltip!.isNotEmpty) {
       button = Tooltip(
         message: widget.tooltip!,
-        waitDuration: const Duration(milliseconds: 400),
         child: button,
       );
     }
@@ -222,7 +232,7 @@ class _GlassIconButtonState extends State<GlassIconButton> {
   }
 }
 
-/// A glassmorphic card for quick access links, evidence records, and settings cards.
+/// Clean surface container preserved for optional glass card usages.
 class GlassCard extends StatelessWidget {
   final Widget child;
   final EdgeInsetsGeometry padding;
@@ -236,7 +246,7 @@ class GlassCard extends StatelessWidget {
   const GlassCard({
     super.key,
     required this.child,
-    this.padding = const EdgeInsets.all(12),
+    this.padding = const EdgeInsets.all(14),
     this.margin,
     this.onTap,
     this.color,
@@ -247,12 +257,13 @@ class GlassCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final palette = GlassTheme.of(context);
     return GlassSurface(
       onTap: onTap,
       margin: margin,
       padding: padding,
-      color: color ?? GlassTheme.surfaceGlass,
-      borderColor: borderColor ?? GlassTheme.borderSubtle,
+      color: color ?? palette.surface,
+      borderColor: borderColor ?? palette.border,
       blur: blur,
       borderRadius: borderRadius ?? BorderRadius.circular(GlassTheme.radiusMd),
       child: child,
@@ -260,8 +271,7 @@ class GlassCard extends StatelessWidget {
   }
 }
 
-/// Ambient mesh canvas background with deep obsidian base and subtle glowing orbs.
-/// Gives true translucent glass surfaces rich light refraction and high-end depth.
+/// Calm, solid warm off-white canvas background without decorative gradients.
 class AmbientCanvasBackground extends StatelessWidget {
   final Widget child;
 
@@ -269,82 +279,10 @@ class AmbientCanvasBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: const BoxDecoration(
-        color: GlassTheme.backgroundDeep,
-        gradient: RadialGradient(
-          center: Alignment(-0.8, -0.9),
-          radius: 1.4,
-          colors: [
-            Color(0x1F7DD3FC), // Subtle icy blue ambient glow
-            Color(0x000C0D11), // Fades to deep obsidian
-          ],
-        ),
-      ),
-      child: Container(
-        decoration: const BoxDecoration(
-          gradient: RadialGradient(
-            center: Alignment(0.9, -0.7),
-            radius: 1.2,
-            colors: [
-              Color(0x1AD48B47), // Soft brand tea-amber ambient glow
-              Color(0x000C0D11),
-            ],
-          ),
-        ),
-        child: child,
-      ),
+    final palette = GlassTheme.of(context);
+    return ColoredBox(
+      color: palette.background,
+      child: child,
     );
   }
 }
-
-/// A floating frosted glass dock for iOS and Android mobile navigation.
-class GlassDock extends StatelessWidget {
-  final Widget child;
-  final EdgeInsetsGeometry margin;
-  final double height;
-
-  const GlassDock({
-    super.key,
-    required this.child,
-    this.margin = const EdgeInsets.only(left: 14, right: 14, bottom: 12),
-    this.height = 58.0,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: margin,
-      height: height,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(28),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(
-            sigmaX: GlassTheme.blurHeavy,
-            sigmaY: GlassTheme.blurHeavy,
-          ),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            decoration: BoxDecoration(
-              color: GlassTheme.surfaceGlassDense,
-              borderRadius: BorderRadius.circular(28),
-              border: Border.all(
-                color: GlassTheme.borderHighlight,
-                width: 1.0,
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withAlpha(70),
-                  blurRadius: 24,
-                  offset: const Offset(0, 8),
-                ),
-              ],
-            ),
-            child: child,
-          ),
-        ),
-      ),
-    );
-  }
-}
-

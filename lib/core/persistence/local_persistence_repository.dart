@@ -96,12 +96,23 @@ class HistoryEntry {
       'session_id',
     };
 
-    final filteredParams = Map<String, String>.from(raw.queryParameters)
+    final filteredParams = Map<String, List<String>>.from(raw.queryParametersAll)
       ..removeWhere((key, _) => sensitiveKeys.contains(key.toLowerCase()));
+
+    if (filteredParams.isEmpty) {
+      return Uri(
+        scheme: raw.scheme,
+        userInfo: cleanUserInfo,
+        host: raw.host,
+        port: raw.hasPort ? raw.port : null,
+        path: raw.path,
+        fragment: raw.hasFragment ? raw.fragment : null,
+      );
+    }
 
     return raw.replace(
       userInfo: cleanUserInfo,
-      queryParameters: filteredParams.isEmpty ? null : filteredParams,
+      queryParameters: filteredParams,
     );
   }
 

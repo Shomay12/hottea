@@ -212,31 +212,39 @@ class MockBrowserEngine implements BrowserEngine {
     _shieldConfig = config;
   }
 
+  void _emit<T>(StreamController<T> controller, T value) {
+    if (!_disposed && !controller.isClosed) {
+      controller.add(value);
+    }
+  }
+
   @override
   Future<void> initialize({Uri? initialUrl}) async {
+    if (_disposed) return;
     final start = initialUrl ?? Uri.parse('about:blank');
     await loadUrl(start);
   }
 
   @override
   Future<void> loadUrl(Uri url) async {
+    if (_disposed) return;
     clearError();
     _blockedCount = 0;
-    _blockedCountController.add(0);
+    _emit(_blockedCountController, 0);
     _isLoading = true;
-    _loadingController.add(true);
-    _progressController.add(0.2);
+    _emit(_loadingController, true);
+    _emit(_progressController, 0.2);
 
     // Validate URL scheme
     if (url.scheme != 'http' && url.scheme != 'https' && url.scheme != 'about') {
       _isLoading = false;
-      _loadingController.add(false);
-      _progressController.add(1.0);
+      _emit(_loadingController, false);
+      _emit(_progressController, 1.0);
       _currentError = BrowserNavigationError(
         failedUrl: url,
         message: 'Unsupported scheme: ${url.scheme}. Only HTTP/HTTPS/about URLs are supported.',
       );
-      _errorController.add(_currentError);
+      _emit(_errorController, _currentError);
       return;
     }
 
@@ -244,68 +252,81 @@ class MockBrowserEngine implements BrowserEngine {
     if (_shieldConfig.isShieldEnabledForHost(url.host) && _shieldConfig.blockAdsAndTrackers && HotTeaShieldRules.isAdOrTracker(url)) {
       recordBlockedItem(1);
       _isLoading = false;
-      _loadingController.add(false);
-      _progressController.add(1.0);
+      _emit(_loadingController, false);
+      _emit(_progressController, 1.0);
       _currentError = BrowserNavigationError(
         failedUrl: url,
         message: 'Blocked by HotTea Shield: Identified as advertising or tracker network.',
       );
-      _errorController.add(_currentError);
+      _emit(_errorController, _currentError);
       return;
     }
 
     _currentUrl = url;
-    _urlController.add(url);
-    _currentTitle = url.host.isEmpty ? url.toString() : url.host;
-    _titleController.add(_currentTitle);
+    _emit(_urlController, url);
+    _currentTitle = url.toString() == 'about:blank'
+        ? ''
+        : (url.host.isEmpty ? url.toString() : url.host);
+    _emit(_titleController, _currentTitle);
 
     // Append to history
     if (_historyIndex < _history.length - 1) {
       _history.removeRange(_historyIndex + 1, _history.length);
     }
-    _history.add(url);
-    _historyIndex = _history.length - 1;
+    if (_history.isEmpty || _history[_historyIndex] != url) {
+      _history.add(url);
+      _historyIndex = _history.length - 1;
+    }
 
     _updateHistoryState();
 
-    _progressController.add(1.0);
+    _emit(_progressController, 1.0);
     _isLoading = false;
-    _loadingController.add(false);
+    _emit(_loadingController, false);
   }
 
   void _updateHistoryState() {
     _canGoBack = _historyIndex > 0;
     _canGoForward = _historyIndex < _history.length - 1;
-    _canGoBackController.add(_canGoBack);
-    _canGoForwardController.add(_canGoForward);
+    _emit(_canGoBackController, _canGoBack);
+    _emit(_canGoForwardController, _canGoForward);
   }
 
   @override
   Future<void> goBack() async {
+    if (_disposed) return;
     if (_canGoBack && _historyIndex > 0) {
+      clearError();
       _historyIndex--;
       _currentUrl = _history[_historyIndex];
-      _urlController.add(_currentUrl);
-      _currentTitle = _currentUrl!.host.isEmpty ? _currentUrl.toString() : _currentUrl!.host;
-      _titleController.add(_currentTitle);
+      _emit(_urlController, _currentUrl);
+      _currentTitle = _currentUrl.toString() == 'about:blank'
+          ? ''
+          : (_currentUrl!.host.isEmpty ? _currentUrl.toString() : _currentUrl!.host);
+      _emit(_titleController, _currentTitle);
       _updateHistoryState();
     }
   }
 
   @override
   Future<void> goForward() async {
+    if (_disposed) return;
     if (_canGoForward && _historyIndex < _history.length - 1) {
+      clearError();
       _historyIndex++;
       _currentUrl = _history[_historyIndex];
-      _urlController.add(_currentUrl);
-      _currentTitle = _currentUrl!.host.isEmpty ? _currentUrl.toString() : _currentUrl!.host;
-      _titleController.add(_currentTitle);
+      _emit(_urlController, _currentUrl);
+      _currentTitle = _currentUrl.toString() == 'about:blank'
+          ? ''
+          : (_currentUrl!.host.isEmpty ? _currentUrl.toString() : _currentUrl!.host);
+      _emit(_titleController, _currentTitle);
       _updateHistoryState();
     }
   }
 
   @override
   Future<void> reload() async {
+    if (_disposed) return;
     if (_currentUrl != null) {
       await loadUrl(_currentUrl!);
     }
@@ -313,8 +334,9 @@ class MockBrowserEngine implements BrowserEngine {
 
   @override
   Future<void> stopLoading() async {
+    if (_disposed) return;
     _isLoading = false;
-    _loadingController.add(false);
+    _emit(_loadingController, false);
   }
 
   @override
@@ -330,17 +352,23 @@ class MockBrowserEngine implements BrowserEngine {
 
   @override
   Future<void> zoomIn() async {
+    if (_disposed) return;
     _zoomLevel = (_zoomLevel * 1.25).clamp(0.25, 5.0);
+    _emit(_progressController, 1.0);
   }
 
   @override
   Future<void> zoomOut() async {
+    if (_disposed) return;
     _zoomLevel = (_zoomLevel * 0.8).clamp(0.25, 5.0);
+    _emit(_progressController, 1.0);
   }
 
   @override
   Future<void> resetZoom() async {
+    if (_disposed) return;
     _zoomLevel = 1.0;
+    _emit(_progressController, 1.0);
   }
 
   @override
@@ -351,8 +379,9 @@ class MockBrowserEngine implements BrowserEngine {
 
   @override
   void clearError() {
+    if (_disposed) return;
     _currentError = null;
-    _errorController.add(null);
+    _emit(_errorController, null);
   }
 
   @override
@@ -434,7 +463,8 @@ class MockBrowserEngine implements BrowserEngine {
 
   @override
   void recordBlockedItem([int count = 1]) {
+    if (_disposed || count <= 0) return;
     _blockedCount += count;
-    _blockedCountController.add(_blockedCount);
+    _emit(_blockedCountController, _blockedCount);
   }
 }

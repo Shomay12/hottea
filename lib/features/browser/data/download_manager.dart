@@ -52,6 +52,7 @@ class DownloadManager {
 
     // Native implementation via dart:io streaming
     _cancellationTokens[id] = false;
+    io.HttpClient? client;
     try {
       final destDir = _getDownloadDirectory();
       final targetFile = io.File('${destDir.path}/$filename');
@@ -59,7 +60,7 @@ class DownloadManager {
       // Prevent accidental overwrites: generate unique name if exists
       final resolvedFile = _resolveUniqueFile(targetFile);
 
-      final client = io.HttpClient();
+      client = io.HttpClient();
       final request = await client.getUrl(url);
       final response = await request.close();
 
@@ -112,8 +113,20 @@ class DownloadManager {
         completedAt: DateTime.now(),
       ));
     } finally {
-      _cancellationTokens.remove(id);
+      final wasCancelled = _cancellationTokens.remove(id) == true;
+      client?.close(force: wasCancelled);
     }
+  }
+
+  /// Retries a failed or cancelled download.
+  Future<void> retryDownload(String id) async {
+    final index = downloads.indexWhere((d) => d.id == id);
+    if (index < 0) return;
+    final old = downloads[index];
+    if (old.status == DownloadStatus.downloading) return;
+    final remaining = List<DownloadItem>.from(downloads)..removeAt(index);
+    downloadsNotifier.value = remaining;
+    await startDownload(old.url, filename: old.filename);
   }
 
   void cancelDownload(String id) {
@@ -175,6 +188,10 @@ class DownloadManager {
   }
 
   String _sanitizeFilename(String raw) {
-    return raw.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    final cleaned = raw.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
+      return 'download';
+    }
+    return cleaned;
   }
 }
